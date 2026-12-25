@@ -6,6 +6,6 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "xhigh"
-  MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "240000"
+  MAX_OUTPUT_TOKENS: "65536"
+  COMPACT_AT_TOKENS: "450000"
   PE_MAX_FIX_ROUNDS: "2"

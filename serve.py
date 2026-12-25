@@ -45,7 +45,7 @@ RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
 )
 CACHE_MARK = "claude" in MODEL.lower()
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "240000"))
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "450000"))
 MAX_FIX_ROUNDS = int(os.environ.get("PE_MAX_FIX_ROUNDS", "2"))
 TOOL_RESULT_CHARS = 32_000
 DIRECT_MCP_CHARS = 40_000
@@ -107,7 +107,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=900,
+    timeout=1800,
 )
 
 FAST_SYSTEM = """You are an expert engineer working inside a Linux container (workdir: {workdir}, no internet access).{mcp}
@@ -663,7 +663,7 @@ class LoopRunner:
     self.record_final = record_final
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
-    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "65536"))
     self.context_window: int | None = None
     self.max_output = self.output_ceiling
     self.token_limit = "max_completion_tokens"
