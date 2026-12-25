@@ -96,7 +96,7 @@ def _render_bytes(
   meta_lines: list[str] = []
 
   if ext == ".pdf":
-    import fitz  # pylint: disable=g-import-not-at-top
+    import pymupdf as fitz  # pylint: disable=g-import-not-at-top
 
     doc = fitz.open(stream=data, filetype="pdf")
     total = len(doc)
@@ -380,7 +380,7 @@ def _audit_bytes(cpath: str, data: bytes) -> list[str]:
 
   if ext == ".pdf":
     try:
-      import fitz  # pylint: disable=g-import-not-at-top
+      import pymupdf as fitz  # pylint: disable=g-import-not-at-top
 
       doc = fitz.open(stream=data, filetype="pdf")
       txt = "\n".join(p.get_text("text") for p in doc)
