@@ -2,7 +2,7 @@
 
 Built on the PLE streaming + MCP + thought-signature + compaction protocol,
 upgraded with four physical-engineering advantages:
-1. Gemini 4 Neon at xhigh reasoning with 240k compaction headroom.
+1. Gemini 4 Neon at xhigh reasoning with evidence-preserving compaction.
 2. Native multimodal visual inspection (inspect_visual) for PDF drawings,
    blueprints, DXF CAD sheets, plots, and generated deliverables.
 3. Offline engineering solver runtime (solver_python) with pre-installed
@@ -25,6 +25,14 @@ import types
 from typing import Any
 
 import eng_tools
+from harness import (
+    FAST_SYSTEM,
+    PE_SOLVER_SYSTEM,
+    PE_VERIFIER_SYSTEM,
+    MCP_DIRECT,
+    MCP_CATALOG,
+    SUMMARY_PROMPT,
+)
 import openai
 import taskbridge
 
@@ -47,6 +55,24 @@ RESPONSES_ONLY = re.compile(
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "450000"))
 MAX_FIX_ROUNDS = int(os.environ.get("PE_MAX_FIX_ROUNDS", "2"))
+# Economy limits include the closing answer and acknowledged compactions.
+COST_SOLVER_CALLS = 28
+COST_REVIEW_CALLS = 9
+COST_FIX_CALLS = 6
+COST_NUDGE_REMAINING = 4
+COST_SOLVER_ADDENDUM = (
+    "Economy profile is on. This phase has a fixed model-call budget."
+    " After tool results, the remaining call count is shown. When few calls"
+    " remain, finish the required work and reply with your complete summary."
+    f" You have {COST_SOLVER_CALLS} acknowledged model calls for the initial"
+    " solution, including the final message. Use the first few to gather"
+    " related evidence together. Execute multi-step calculations and tests in"
+    " code instead of reading each item in a separate turn. Aim to have a"
+    " complete first delivery on disk halfway through, then reopen its files"
+    " and check dimensions, source references and governing cases. Leave"
+    " uncertain findings explicit. Independent review and correction have"
+    " separate budgets. End early if the checks pass."
+)
 TOOL_RESULT_CHARS = 32_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
@@ -54,6 +80,11 @@ KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 VERIFIER_MIN_LEFT_SEC = 720
 RETRY_WAITS = (5, 15, 30, 60, 120)
+
+
+def cost_profile_enabled() -> bool:
+  return os.environ.get("PE_COST_PROFILE", "").strip().lower() == "economy"
+
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -110,65 +141,6 @@ client = openai.AsyncOpenAI(
     timeout=1800,
 )
 
-FAST_SYSTEM = """You are an expert engineer working inside a Linux container (workdir: {workdir}, no internet access).{mcp}
-Follow the instruction exactly. Do not create any extra or temporary files inside {workdir} beyond what the task asks for. When finished, reply concisely without calling a tool."""
-
-PE_SOLVER_SYSTEM = """You are a Principal Licensed Professional Engineer (PE) solving a complex real-world physical-engineering task inside a Linux container (workdir: {workdir}, no internet access).{mcp}
-
-Core Tools:
-- `bash`, `read_file`, `write_file`, `edit_file`: act inside the task container.
-- `inspect_visual`: renders PDF pages, DXF CAD drawings, PNG/JPG figures, and generated PDFs at high DPI (with optional normalized crop `[x0,y0,x1,y1]`) directly into your vision input. ALWAYS visually inspect engineering drawings, site maps, title blocks, callouts, charts, and schedules rather than relying on raw text alone.
-- `solver_python`: executes Python in the offline engineering solver environment pre-installed with `ortools`, `scipy`, `sympy`, `pint`, `numpy`, `pandas`, `shapely`, `networkx`, `pymupdf`, `pdfplumber`, `openpyxl`, `python-docx`, `python-pptx`, `reportlab`, `ezdxf`, `ifcopenshell`, `matplotlib`, and `pillow`. Use `sync_from` to pull task files in and `sync_to` to push generated outputs back to the task container.
-- `verify_deliverables`: deterministically validates deliverable archives, spreadsheets, docs, PDFs, IFC models, and Python scripts.
-
-Non-Negotiable Physical-Engineering Protocol:
-1. Complete Forensic Reconnaissance FIRST:
-   - Read the entire task prompt, every input spec/PDF/drawing/spreadsheet, and query ALL relevant MCP tools (emails, project apps, spreadsheets, approvals, addenda, review comments) before locking assumptions.
-   - Keep ALL temporary working scripts and scratch files strictly in `/tmp/pe_work/` so deliverable directories remain spotless.
-2. Hard-Constraint First (`G = 1` Gate):
-   - Many engineering tasks are scored as `s = 0.4*p + 0.6*G*O'` where breaking even ONE hard safety, code, clearance, clash, structural, or regulatory constraint sets `G = 0` and caps score at `0.40`.
-   - Extract every hard constraint and required deliverable path into a deterministic Python validator script in `/tmp/pe_work/check_all.py`. Test every candidate against 100% hard constraints and units (`pint`).
-   - Discipline trap checks: Structural (LRFD vs ASD load combos, kip/lbf & ft-kip/in-kip units, diaphragm shear & L/360 deflection); Civil/BIM (verify `IfcSIUnit` mm vs m before geometry math, 3D bounding-box clash checks, geotech FS >= required static/seismic); Electrical (NEC 310.15 temp+conduit ampacity derating, 1-ph `2*K*I*L/CM` vs 3-ph `sqrt(3)*K*I*L/CM` voltage drop <= 3%/5%, breaker trip coordination); Mechanical/MEP (3D rack/obstacle clearances, bend radius, Darcy-Weisbach pressure drop, BTU/hr vs kW vs 12,000-BTU/hr tons).
-3. Early Feasible Deliverable, Then Aggressive Optimization (`O' -> 1.0`):
-   - Write a valid, fully compliant deliverable early so time pressure can never leave a zero.
-   - For optimization, routing, layout, sizing, or cost-minimization tasks, DO NOT settle for a naive feasible baseline. Use formal optimization (`ortools` CP-SAT/LP/MIP, `scipy.optimize`, multi-start local search, or exact enumeration) via `solver_python` or `bash` to push the objective as close to the theoretical lower/upper bound as possible while preserving `G = 1` with explicit margin.
-4. Production-Grade Deliverables & Rubric Completeness:
-   - Write every deliverable to its EXACT required path, filename, archive layout (e.g. `submission.zip`), and native binary format (`.xlsx` with live formulas & zero `#REF!/#DIV/0!`, `.docx`, `.pdf`, `.ifc`, `.py`).
-   - Run `verify_deliverables` on every output file and visually inspect key generated plots/PDFs with `inspect_visual`.
-   - You have about {minutes} minutes total; remaining time is shown after tool calls.
-
-When finished, reply without calling a tool: provide a crisp, thorough engineering transmittal listing every deliverable path, key verified numerical results, governing codes/assumptions, constraint-check results, and any MCP actions completed. That message is graded alongside your files."""
-
-PE_VERIFIER_SYSTEM = """You are an Independent Adversarial PE Reviewer auditing another engineer's deliverables inside a Linux container (workdir: {workdir}, no internet access).{mcp}
-Do NOT create or modify any task deliverables; inspect only (any temporary check scripts must live strictly inside `/tmp/pe_audit/` and never touch deliverable directories).
-
-Your audit checklist:
-1. Exact Deliverable Paths & Integrity: call `verify_deliverables` on every deliverable path requested by the task. Confirm exact path, non-empty size, valid ZIP/XLSX/DOCX/PDF/IFC/Python structure, zero placeholder/TODO/NaN/Excel-error tokens.
-2. Hard-Constraint & Calculation Re-Verification (`G = 1`): independently recompute the critical engineering numbers, units, load combinations, safety factors, clearances, clashes, and code limits from the raw input files and MCP records (and visually verify key drawings/pages via `inspect_visual` if drawings are involved).
-3. Optimization Headroom (`O'`): if the task has a quantitative design objective (cost, cable/pipe length, clashes, weight, utilization), check whether the delivered design is genuinely optimized or leaves obvious >5% improvement on the table.
-4. Rubric & MCP Completeness: verify every explicit question, review comment, stakeholder email/MCP action, and deliverable section was addressed accurately.
-
-If EVERY requirement, hard constraint, deliverable format, and calculation holds with no material gaps, reply with the single word:
-PASS
-
-Otherwise, reply with a concise numbered list of concrete, actionable defects (exact file paths, exact wrong numbers/constraints, exact missing items) so the solver can fix every one immediately."""
-
-MCP_DIRECT = """
-
-The task also provides project application tools named `<server>__<tool>`."""
-
-MCP_CATALOG = """
-
-The task provides project application tools listed below by server. Call `mcp_find` to inspect parameter schemas and `mcp_call` to invoke them.
-{catalog}"""
-
-SUMMARY_PROMPT = """The conversation is approaching the context threshold, so earlier turns will be compacted. Write dense, exact engineering notes preserving:
-1. Every deliverable path, required format, and current file status on disk.
-2. Every verified engineering constant, governing code/standard, hard constraint (G), and current best objective (O).
-3. Every key finding from PDFs/drawings, spreadsheets, and MCP apps (with exact numbers/IDs).
-4. Exactly what remains to finish or optimize."""
-
-
 def tool(
     name: str, description: str, required: list[str], **properties: Any
 ) -> dict[str, Any]:
@@ -184,6 +156,46 @@ def tool(
           },
       },
   }
+
+
+def _deliverable_schema() -> dict[str, Any]:
+  """Identical read-only options for independent review and production."""
+  return tool(
+      "verify_deliverables",
+      "Run deterministic format and integrity checks on deliverable files"
+      " (.zip, .xlsx, .docx, .pdf, .ifc, .py, .json, text) in the task"
+      " container. Default calls keep that format audit. To read saved"
+      " workbook cells, pass exactly one .xlsx path or one .zip path plus"
+      " the exact archive member, a named sheet, and selected rows and"
+      " columns. The projection returns addresses, literals, blanks, and"
+      " formulas without extracting the archive or evaluating formulas."
+      " Cached formula values are unverified. Oversized or incomplete"
+      " requests are refused or marked OMITTED.",
+      ["paths"],
+      paths={
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "List of task container deliverable file paths to audit. Projection requires exactly one path.",
+      },
+      member={
+          "type": "string",
+          "description": "Exact ZIP member name of the saved .xlsx. Required for archive projection; omit for a direct .xlsx path.",
+      },
+      sheet={
+          "type": "string",
+          "description": "Named worksheet to project. Required for cell projection.",
+      },
+      rows={
+          "type": "array",
+          "items": {"type": "integer"},
+          "description": "Selected 1-indexed rows. Required for cell projection; keep the selection small.",
+      },
+      columns={
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Selected columns as letters such as A or C. Required for cell projection.",
+      },
+  )
 
 
 CORE_TOOLS = [
@@ -246,7 +258,13 @@ CORE_TOOLS = [
         " python-pptx, reportlab, ezdxf, ifcopenshell, matplotlib, pillow."
         " Sync input files from the task container via sync_from (found under"
         " os.environ['TASK_FS'] + container_path and by basename in CWD) and"
-        " push output files back via sync_to.",
+        " push output files back via sync_to. Delivery uses producer files"
+        " snapshotted before the solver runs, so a revised basename or path"
+        " is kept even if an untouched seed copy remains. Conflicting"
+        " candidate updates, a shared output basename, an ambiguous input"
+        " basename, a missing member of a multi-file set, a nonzero exit, or"
+        " a timeout leave previous container files unchanged. A zero-length"
+        " file is transported as written.",
         ["code"],
         code={"type": "string", "description": "Python script source to execute."},
         sync_from={
@@ -261,22 +279,57 @@ CORE_TOOLS = [
         },
         timeout_sec={"type": "integer", "description": "Timeout in seconds (default 180, max 600)."},
     ),
-    tool(
-        "verify_deliverables",
-        "Run deterministic format and integrity checks on deliverable files"
-        " (.zip, .xlsx, .docx, .pdf, .ifc, .py, .json, text) in the task"
-        " container.",
-        ["paths"],
-        paths={
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "List of task container deliverable file paths to audit.",
-        },
-    ),
+    _deliverable_schema(),
 ]
 
-READ_ONLY_CORE_TOOLS = [
-    t for t in CORE_TOOLS if t["function"]["name"] not in ("write_file", "edit_file")
+# Independent audit may only use tools that cannot mutate task or external
+# state. Shell, code execution, writes, and MCP stay on the solver.
+REVIEWER_TOOL_NAMES = frozenset({
+    "read_file",
+    "list_files",
+    "inspect_visual",
+    "verify_deliverables",
+})
+REVIEWER_TOOLS = [
+    tool(
+        "read_file",
+        "Read a UTF-8 text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "list_files",
+        "Observation-only listing of files and sizes under a task-container"
+        " directory. Defaults to the required inspection roots `/app`,"
+        " `/filesystem`, and the task workdir. Does not follow directory"
+        " symlinks, read file contents, or change any files. Truncated"
+        " listings are marked TRUNCATED.",
+        [],
+        path={
+            "type": "string",
+            "description": (
+                "Directory or file to list. Omit to list /app, /filesystem,"
+                " and the task workdir."
+            ),
+        },
+    ),
+    tool(
+        "inspect_visual",
+        "Render a PDF page, DXF CAD drawing, or image file from the task"
+        " container at high DPI and attach the rendered PNG for direct visual"
+        " inspection. Supports normalized crop=[x0,y0,x1,y1] in [0,1] to zoom"
+        " into title blocks, dimensions, schedules, or schematic details.",
+        ["path"],
+        path={"type": "string", "description": "Container path to PDF/DXF/PNG/JPG."},
+        page={"type": "integer", "description": "1-indexed PDF page number (default 1)."},
+        dpi={"type": "integer", "description": "Render DPI 72-400 (default 180; use 300-400 for zoomed crops)."},
+        crop={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional normalized [x0, y0, x1, y1] region in 0..1.",
+        },
+    ),
+    _deliverable_schema(),
 ]
 
 MCP_TOOLS = [
@@ -655,6 +708,8 @@ class LoopRunner:
       read_only: bool = False,
       finish_margin: float = FINISH_MARGIN_SEC,
       record_final: bool = True,
+      cost_budget: int | None = None,
+      cost_phase: str = "",
   ):
     self.session = session
     self.tools = list(tools)
@@ -664,6 +719,11 @@ class LoopRunner:
     self.record_final = record_final
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    profile = cost_profile_enabled()
+    self.cost_budget = cost_budget if profile else None
+    self.cost_phase = cost_phase if profile else ""
+    self.acked = 0
+    self.cost_nudged = False
     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "65536"))
     self.context_window: int | None = None
     self.max_output = self.output_ceiling
@@ -678,10 +738,37 @@ class LoopRunner:
     self.messages = messages
     stop_margin = self.finish_margin if reserve is None else reserve
     nudges, head = 0, ""
+    if self.cost_budget is not None:
+      self.acked = 0
+      self.cost_nudged = False
     while True:
       left = self.session.time_left()
       if left is not None and left < stop_margin:
         return await self.finish("Time budget for this phase is almost up.", stop_margin)
+      if self.cost_budget is not None and self.calls_left() <= 1:
+        await self.session.log(self.cost_tally("phase-budget"))
+        return await self.finish(
+            "The model-call budget for this phase has one call left for the"
+            " closing summary.",
+            stop_margin,
+        )
+      if (
+          self.cost_budget is not None
+          and not self.cost_nudged
+          and self.cost_budget > COST_NUDGE_REMAINING
+          and 1 < self.calls_left() <= COST_NUDGE_REMAINING
+      ):
+        remain = self.calls_left()
+        self.messages.append({
+            "role": "user",
+            "content": (
+                f"Economy profile: {remain} model calls remain in this"
+                f" {self.cost_phase} phase, including the closing summary."
+                " Continue the required work, then reply with your complete"
+                " summary."
+            ),
+        })
+        self.cost_nudged = True
       try:
         reply = await self.complete(reserve=stop_margin, head=head)
       except OutOfTime:
@@ -711,6 +798,8 @@ class LoopRunner:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if self.cost_budget is not None:
+            await self.session.log(self.cost_tally("phase-stop"))
           return text or self.session.final_message
         nudges += 1
         self.messages.append({
@@ -757,6 +846,8 @@ class LoopRunner:
 
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+      if self.cost_budget is not None:
+        self.note_cost_status()
 
   async def finish(self, why: str, stop_margin: float) -> str:
     self.messages.append({
@@ -778,6 +869,8 @@ class LoopRunner:
       )
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
+    if self.cost_budget is not None:
+      await self.session.log(self.cost_tally("handoff"))
     return text or (self.session.final_message if self.record_final else "")
 
   async def complete(
@@ -794,6 +887,8 @@ class LoopRunner:
         if reply.finish is None:
           raise StreamCut("stream ended without finish reason")
         await self.record(reply)
+        if self.cost_budget is not None:
+          self.acked += 1
         return reply
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(str(exc)):
@@ -923,6 +1018,38 @@ class LoopRunner:
         if room is None
         else max(MIN_OUTPUT, min(self.output_ceiling, room))
     )
+
+  def calls_left(self) -> int:
+    if self.cost_budget is None:
+      return 0
+    return max(0, self.cost_budget - self.acked)
+
+  def cost_status(self) -> str:
+    remain = self.calls_left()
+    if remain == 1:
+      return (
+          f"[economy {self.cost_phase}: 1 model call left for the closing"
+          " summary]"
+      )
+    return f"[economy {self.cost_phase}: {remain} model calls left]"
+
+  def cost_tally(self, why: str) -> str:
+    return (
+        f"economy {why}: phase={self.cost_phase} acked={self.acked}"
+        f" budget={self.cost_budget} remain={self.calls_left()}"
+    )
+
+  def note_cost_status(self) -> None:
+    status = self.cost_status()
+    if self.messages:
+      last = self.messages[-1]
+      if last.get("role") == "tool" and isinstance(last.get("content"), str):
+        last["content"] += "\n" + status
+        return
+      if last.get("role") == "user" and isinstance(last.get("content"), list):
+        last["content"].append({"type": "text", "text": status})
+        return
+    self.messages.append({"role": "user", "content": status})
 
   def compact_at(self) -> int:
     if not self.context_window:
@@ -1119,16 +1246,24 @@ class LoopRunner:
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
-      if name == "mcp_call":
-        name, args = str(args.get("tool", "")), args.get("arguments") or {}
-        args = json.loads(args) if isinstance(args, str) else args
-        if name not in self.mcp:
-          return f"error: no tool named {name!r}; use mcp_find"
-      if name in self.mcp:
-        server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
-      if name == "mcp_find":
-        return self.find_mcp(str(args.get("query", "")))
+      # Exact advertised name, before mcp_call rewriting or alias lookup.
+      if self.read_only and name not in REVIEWER_TOOL_NAMES:
+        return (
+            f"error: tool {name!r} is not available during independent"
+            " audit; allowed tools are list_files, read_file,"
+            " inspect_visual, verify_deliverables"
+        )
+      if not self.read_only:
+        if name == "mcp_call":
+          name, args = str(args.get("tool", "")), args.get("arguments") or {}
+          args = json.loads(args) if isinstance(args, str) else args
+          if name not in self.mcp:
+            return f"error: no tool named {name!r}; use mcp_find"
+        if name in self.mcp:
+          server, t = self.mcp[name]
+          return clip(await server.call(t["name"], args))
+        if name == "mcp_find":
+          return self.find_mcp(str(args.get("query", "")))
       if name == "inspect_visual":
         text, attachment = await eng_tools.inspect_visual(
             self.session,
@@ -1141,30 +1276,45 @@ class LoopRunner:
           self.pending_images.append(attachment)
         return clip(text)
       if name == "solver_python":
-        sync_to = [] if self.read_only else args.get("sync_to")
+        if self.read_only:
+          return "error: solver_python is disabled during independent audit"
         return clip(
             await eng_tools.solver_python(
                 self.session,
                 code=str(args["code"]),
                 sync_from=args.get("sync_from"),
-                sync_to=sync_to,
+                sync_to=args.get("sync_to"),
                 timeout_sec=int(args.get("timeout_sec") or 180),
             )
         )
       if name == "verify_deliverables":
+        extra = {}
+        for key in ("member", "sheet", "rows", "columns"):
+          if key in args:
+            extra[key] = args.get(key)
         return clip(
             await eng_tools.verify_deliverables(
-                self.session, list(args.get("paths") or [])
+                self.session, list(args.get("paths") or []), **extra
             )
         )
-      if self.read_only and name in ("write_file", "edit_file"):
-        return "error: write tools are disabled during read-only audit"
+      if name == "list_files":
+        return clip(
+            await eng_tools.list_files(
+                self.session, args.get("path")
+            )
+        )
+      if self.read_only and name in ("write_file", "edit_file", "bash"):
+        return "error: mutating tools are disabled during independent audit"
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
+      if self.read_only and name != "read_file":
+        return (
+            f"error: tool {name!r} is not available during independent audit"
+        )
       return (
           clip(await handler(**args))
           if handler
@@ -1207,7 +1357,8 @@ class LoopRunner:
     if b"\0" in data[:8192]:
       return (
           f"{path} is binary ({len(data)} bytes); use inspect_visual for"
-          " PDF/DXF/images or solver_python/bash for office/IFC/ZIP archives."
+          " PDF/DXF/images or verify_deliverables for office/IFC/ZIP"
+          " archives."
       )
     return data.decode("utf-8", "replace") or "(empty file)"
 
@@ -1286,6 +1437,8 @@ class LoopRunner:
       cut -= 1
     if cut < 10:
       return bool(cuts or dropped_imgs)
+    if self.cost_budget is not None and self.acked >= self.cost_budget - 1:
+      return bool(cuts or dropped_imgs)
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
@@ -1296,6 +1449,8 @@ class LoopRunner:
       await self.session.log(f"context: summary failed ({str(exc)[:200]})")
       return bool(cuts or dropped_imgs)
     await self.report(notes)
+    if self.cost_budget is not None and notes.finish is not None:
+      self.acked += 1
     text = visible(notes.text) if notes.finish is not None else ""
     if not text:
       return bool(cuts or dropped_imgs)
@@ -1410,8 +1565,15 @@ async def solve(session: taskbridge.Session) -> str:
   # Fast Direct Mode for brief smoke/MCP kit checks (zero extra files or turns)
   if is_short_smoke_task(session):
     tools = CORE_TOOLS[:4] + mcp_tools
+    profile = cost_profile_enabled()
     runner = LoopRunner(
-        session, tools, mcp, read_only=False, finish_margin=finish_margin
+        session,
+        tools,
+        mcp,
+        read_only=False,
+        finish_margin=finish_margin,
+        cost_budget=COST_SOLVER_CALLS if profile else None,
+        cost_phase="solver" if profile else "",
     )
     messages = [
         {
@@ -1431,6 +1593,7 @@ async def solve(session: taskbridge.Session) -> str:
     )
 
   solver_tools = list(CORE_TOOLS) + mcp_tools
+  profile = cost_profile_enabled()
   solver = LoopRunner(
       session,
       solver_tools,
@@ -1438,15 +1601,20 @@ async def solve(session: taskbridge.Session) -> str:
       read_only=False,
       finish_margin=finish_margin,
       record_final=True,
+      cost_budget=COST_SOLVER_CALLS if profile else None,
+      cost_phase="solver" if profile else "",
   )
+  solver_system = PE_SOLVER_SYSTEM.format(
+      workdir=session.workdir,
+      mcp=mcp_prompt,
+      minutes=int(left / 60) if left else "unlimited",
+  )
+  if profile:
+    solver_system += "\n\n" + COST_SOLVER_ADDENDUM
   solver_messages = [
       {
           "role": "system",
-          "content": PE_SOLVER_SYSTEM.format(
-              workdir=session.workdir,
-              mcp=mcp_prompt,
-              minutes=int(left / 60) if left else "unlimited",
-          ),
+          "content": solver_system,
       },
       {"role": "user", "content": user_prompt},
   ]
@@ -1460,7 +1628,9 @@ async def solve(session: taskbridge.Session) -> str:
   answer = await solver.run_turns(solver_messages, reserve=audit_reserve)
 
   # Stage 2: Independent Adversarial PE Verifier (fresh conversation!)
-  verifier_tools = list(READ_ONLY_CORE_TOOLS) + mcp_tools
+  # Advertise only the observation allowlist. Pass an empty MCP table so a
+  # runtime alias cannot be dispatched even if a name leaked into the call.
+  verifier_tools = list(REVIEWER_TOOLS)
   for round_idx in range(1, MAX_FIX_ROUNDS + 1):
     rem = session.time_left()
     if rem is not None and rem < VERIFIER_MIN_LEFT_SEC:
@@ -1469,20 +1639,26 @@ async def solve(session: taskbridge.Session) -> str:
       )
       break
     await session.log(f"pe-verifier: starting independent audit round {round_idx}")
+    listing = await eng_tools.list_files(session)
     verifier = LoopRunner(
         session,
         verifier_tools,
-        mcp,
+        {},
         read_only=True,
         finish_margin=finish_margin,
         record_final=False,
+        cost_budget=COST_REVIEW_CALLS if profile else None,
+        cost_phase="review" if profile else "",
     )
     verdict = await verifier.run_turns(
         [
             {
                 "role": "system",
-                "content": PE_VERIFIER_SYSTEM.format(
-                    workdir=session.workdir, mcp=mcp_prompt
+                "content": PE_VERIFIER_SYSTEM.format(workdir=session.workdir)
+                + (
+                    f"\nYou have {COST_REVIEW_CALLS} model calls including your verdict."
+                    " Batch the checks and report the most consequential discrepancy first."
+                    if profile else ""
                 ),
             },
             {
@@ -1490,9 +1666,15 @@ async def solve(session: taskbridge.Session) -> str:
                 "content": (
                     f"ORIGINAL ENGINEERING TASK:\n{session.instruction}\n\n"
                     f"ENGINEER'S DELIVERABLE SUMMARY:\n{answer}\n\n"
-                    "Audit every deliverable on disk, verify all hard"
-                    " constraints (G=1), check optimization quality (O'), and"
-                    " reply PASS or a numbered defect list."
+                    "OBSERVATION-ONLY WORKSPACE LISTING:\n"
+                    f"{listing or '(listing unavailable)'}\n\n"
+                    "Inspect every required path, including /app and"
+                    " /filesystem. Cross-check the engineer summary against"
+                    " the files by hand. If a required file is missing, a"
+                    " truncated listing still hides evidence, a claimed result is false, or"
+                    " verification is missing, reply with a numbered defect"
+                    " list the solver can fix. Reply PASS only when the files"
+                    " on disk support every requirement."
                 ),
             },
         ],
@@ -1515,6 +1697,9 @@ async def solve(session: taskbridge.Session) -> str:
             " provide your updated final engineering summary."
         ),
     })
+    if profile:
+      solver.cost_budget = COST_FIX_CALLS
+      solver.cost_phase = "fix"
     answer = await solver.run_turns(solver_messages, reserve=finish_margin)
 
   return answer or session.final_message

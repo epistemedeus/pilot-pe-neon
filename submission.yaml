@@ -1,11 +1,12 @@
 name: pilot-pe-neon
-model_api: google-cloud/gemini-4-neon
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  REASONING_EFFORT: "xhigh"
+  REASONING_EFFORT: "high"
   MAX_OUTPUT_TOKENS: "65536"
   COMPACT_AT_TOKENS: "450000"
-  PE_MAX_FIX_ROUNDS: "2"
+  PE_MAX_FIX_ROUNDS: "1"
+  PE_COST_PROFILE: "economy"
